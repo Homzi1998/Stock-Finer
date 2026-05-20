@@ -12,10 +12,23 @@ from __future__ import annotations
 import argparse
 import logging
 import math
-import sys
+import os, sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
+
+try:
+    import MetaTrader5 as mt5  # type: ignore
+except ImportError:
+    mt5 = None  # type: ignore
+
+try:
+    import pandas as pd
+    import numpy as np
+except ImportError:
+    pd = None  # type: ignore
+    np = None  # type: ignore
 
 
 LOGGER = logging.getLogger("mt5-doubler-bot")
@@ -25,6 +38,10 @@ LOGGER = logging.getLogger("mt5-doubler-bot")
 class BotConfig:
     symbol: str
     side: str
+    timeframe: str
+    history_bars: int
+    fast_sma: int
+    slow_sma: int
     order_count: int
     starting_lot: float
     lot_multiplier: float
@@ -43,12 +60,10 @@ class Mt5Client:
     """Thin wrapper around the MetaTrader5 Python package."""
 
     def __init__(self) -> None:
-        try:
-            import MetaTrader5 as mt5  # type: ignore
-        except ImportError as exc:
+        if mt5 is None:
             raise RuntimeError(
                 "MetaTrader5 package is not installed. Run: pip install -r requirements.txt"
-            ) from exc
+            )
 
         self.mt5 = mt5
 
@@ -79,6 +94,52 @@ class Mt5Client:
             code, message = self.mt5.last_error()
             raise RuntimeError(f"Could not read positions: {code} {message}")
         return [position for position in positions if int(position.magic) == magic]
+
+    def rates_frame(self, symbol: str, timeframe: str, bars: int) -> pd.DataFrame:
+        if pd is None:
+            raise RuntimeError("pandas is not installed. Run: pip install -r requirements.txt")
+
+        timeframe_name = timeframe.upper()
+        timeframe_value = getattr(self.mt5, f"TIMEFRAME_{timeframe_name}", None)
+        if timeframe_value is None:
+            raise RuntimeError(f"Unsupported timeframe {timeframe!r}")
+
+        utc_to = datetime.now(timezone.utc)
+        utc_from = utc_to - timedelta(days=max(1, bars))
+        LOGGER.debug("Loading rates from %s to %s", utc_from.isoformat(), utc_to.isoformat())
+
+        rates = self.mt5.copy_rates_from(symbol, timeframe_value, utc_to, bars)
+        if rates is None:
+            code, message = self.mt5.last_error()
+            raise RuntimeError(f"Could not read rates: {code} {message}")
+        if len(rates) == 0:
+            raise RuntimeError(f"No historical rates returned for {symbol}")
+
+        frame = pd.DataFrame(rates)
+        frame["time"] = pd.to_datetime(frame["time"], unit="s", utc=True)
+        return frame.sort_values("time").reset_index(drop=True)
+
+    def trend_side(self, symbol: str, timeframe: str, bars: int, fast: int, slow: int) -> str:
+        if np is None:
+            raise RuntimeError("numpy is not installed. Run: pip install -r requirements.txt")
+
+        frame = self.rates_frame(symbol, timeframe, bars)
+        if len(frame) < slow:
+            raise RuntimeError(f"Need at least {slow} bars for SMA trend filter")
+
+        frame["fast_sma"] = frame["close"].rolling(fast).mean()
+        frame["slow_sma"] = frame["close"].rolling(slow).mean()
+        latest = frame.dropna().iloc[-1]
+        side = np.array(["sell", "buy"])[int(latest["fast_sma"] >= latest["slow_sma"])]
+        LOGGER.info(
+            "Auto side from %s %s: fast_sma=%.5f slow_sma=%.5f -> %s",
+            symbol,
+            timeframe.upper(),
+            latest["fast_sma"],
+            latest["slow_sma"],
+            side.upper(),
+        )
+        return str(side)
 
     def send_market_order(
         self,
@@ -188,15 +249,16 @@ class DoublingBot:
 
                 positions = self.client.positions(cfg.symbol, cfg.magic)
                 if not positions:
+                    trade_side = self._cycle_side()
                     LOGGER.info(
                         "Opening cycle %s: %s x %.2f lot %s orders, target profit %.2f",
                         cycle_number,
                         cfg.order_count,
                         self.current_lot,
-                        cfg.side.upper(),
+                        trade_side.upper(),
                         self.current_target,
                     )
-                    self._open_cycle_orders()
+                    self._open_cycle_orders(trade_side)
                     time.sleep(cfg.poll_seconds)
                     continue
 
@@ -251,16 +313,29 @@ class DoublingBot:
         elif positions:
             LOGGER.info("DRY RUN: would keep waiting for profit target.")
         else:
+            trade_side = self._cycle_side()
             LOGGER.info("DRY RUN: no bot positions found; would open a new cycle.")
-            self._open_cycle_orders()
+            self._open_cycle_orders(trade_side)
 
-    def _open_cycle_orders(self) -> None:
+    def _cycle_side(self) -> str:
+        cfg = self.config
+        if cfg.side != "auto":
+            return cfg.side
+        return self.client.trend_side(
+            cfg.symbol,
+            cfg.timeframe,
+            cfg.history_bars,
+            cfg.fast_sma,
+            cfg.slow_sma,
+        )
+
+    def _open_cycle_orders(self, trade_side: str) -> None:
         cfg = self.config
         for order_index in range(1, cfg.order_count + 1):
             if cfg.live:
                 self.client.send_market_order(
                     symbol=cfg.symbol,
-                    side=cfg.side,
+                    side=trade_side,
                     lot=self.current_lot,
                     deviation=cfg.deviation,
                     magic=cfg.magic,
@@ -272,7 +347,7 @@ class DoublingBot:
                     "DRY RUN: would open order %s/%s: %s %.2f lot %s",
                     order_index,
                     cfg.order_count,
-                    cfg.side.upper(),
+                    trade_side.upper(),
                     self.current_lot,
                     cfg.symbol,
                 )
@@ -312,10 +387,11 @@ class DoublingBot:
         if not cfg.live:
             LOGGER.warning("No orders will be sent unless --live is supplied.")
         LOGGER.info(
-            "Config: symbol=%s side=%s orders=%s starting_lot=%.2f lot_multiplier=%.2f "
-            "max_lot=%.2f starting_target=%.2f account_goal=%.2f",
+            "Config: symbol=%s side=%s timeframe=%s orders=%s starting_lot=%.2f "
+            "lot_multiplier=%.2f max_lot=%.2f starting_target=%.2f account_goal=%.2f",
             cfg.symbol,
             cfg.side,
+            cfg.timeframe,
             cfg.order_count,
             cfg.starting_lot,
             cfg.lot_multiplier,
@@ -343,6 +419,13 @@ def positive_int(value: str) -> int:
     return parsed
 
 
+def env_flag(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -350,81 +433,109 @@ def build_parser() -> argparse.ArgumentParser:
             "then double the target and repeat."
         )
     )
-    parser.add_argument("--symbol", default="XAUUSD", help="MT5 symbol to trade")
+    parser.add_argument(
+        "--symbol",
+        default=os.getenv("MT5_SYMBOL", "XAUUSD"),
+        help="MT5 symbol to trade",
+    )
     parser.add_argument(
         "--side",
-        choices=("buy", "sell"),
-        default="buy",
-        help="Order direction for each cycle",
+        choices=("buy", "sell", "auto"),
+        default=os.getenv("MT5_SIDE", "buy"),
+        help="Order direction for each cycle, or auto to use SMA trend direction",
+    )
+    parser.add_argument(
+        "--timeframe",
+        default=os.getenv("MT5_TIMEFRAME", "M5"),
+        help="MT5 timeframe used when --side auto is enabled",
+    )
+    parser.add_argument(
+        "--history-bars",
+        type=positive_int,
+        default=positive_int(os.getenv("MT5_HISTORY_BARS", "100")),
+        help="Historical bars used when --side auto is enabled",
+    )
+    parser.add_argument(
+        "--fast-sma",
+        type=positive_int,
+        default=positive_int(os.getenv("MT5_FAST_SMA", "10")),
+        help="Fast SMA period used when --side auto is enabled",
+    )
+    parser.add_argument(
+        "--slow-sma",
+        type=positive_int,
+        default=positive_int(os.getenv("MT5_SLOW_SMA", "30")),
+        help="Slow SMA period used when --side auto is enabled",
     )
     parser.add_argument(
         "--orders",
         type=positive_int,
-        default=2,
+        default=positive_int(os.getenv("MT5_ORDERS", "2")),
         help="Number of market orders to open per cycle",
     )
     parser.add_argument(
         "--starting-lot",
         type=positive_float,
-        default=0.01,
+        default=positive_float(os.getenv("MT5_STARTING_LOT", "0.01")),
         help="Starting lot size for each order",
     )
     parser.add_argument(
         "--lot-multiplier",
         type=positive_float,
-        default=1.0,
+        default=positive_float(os.getenv("MT5_LOT_MULTIPLIER", "1.0")),
         help="Lot multiplier after a winning cycle. Use 2 to double lot size too.",
     )
     parser.add_argument(
         "--max-lot",
         type=positive_float,
-        default=0.01,
+        default=positive_float(os.getenv("MT5_MAX_LOT", "0.01")),
         help="Maximum lot size allowed by this bot",
     )
     parser.add_argument(
         "--starting-profit-target",
         type=positive_float,
-        default=2.0,
+        default=positive_float(os.getenv("MT5_STARTING_PROFIT_TARGET", "2.0")),
         help="First cycle profit target in account currency",
     )
     parser.add_argument(
         "--account-goal",
         type=positive_float,
-        default=100000.0,
+        default=positive_float(os.getenv("MT5_ACCOUNT_GOAL", "100000.0")),
         help="Stop once account equity reaches this value",
     )
     parser.add_argument(
         "--poll-seconds",
         type=positive_float,
-        default=3.0,
+        default=positive_float(os.getenv("MT5_POLL_SECONDS", "3.0")),
         help="Seconds between account/position checks",
     )
     parser.add_argument(
         "--reopen-delay-seconds",
         type=float,
-        default=1.0,
+        default=float(os.getenv("MT5_REOPEN_DELAY_SECONDS", "1.0")),
         help="Seconds to wait after closing a cycle before reopening",
     )
     parser.add_argument(
         "--deviation",
         type=positive_int,
-        default=20,
+        default=positive_int(os.getenv("MT5_DEVIATION", "20")),
         help="Maximum price deviation in points for MT5 orders",
     )
     parser.add_argument(
         "--magic",
         type=int,
-        default=20260520,
+        default=int(os.getenv("MT5_MAGIC", "20260520")),
         help="Magic number used to identify this bot's positions",
     )
     parser.add_argument(
         "--comment",
-        default="mt5-doubler-bot",
+        default=os.getenv("MT5_COMMENT", "mt5-doubler-bot"),
         help="Comment attached to MT5 orders",
     )
     parser.add_argument(
         "--live",
         action="store_true",
+        default=env_flag("MT5_LIVE"),
         help="Send real MT5 orders. Without this flag the bot only logs intended actions.",
     )
     parser.add_argument(
@@ -439,13 +550,21 @@ def build_parser() -> argparse.ArgumentParser:
 def parse_args(argv: Optional[Iterable[str]] = None) -> BotConfig:
     parser = build_parser()
     args = parser.parse_args(argv)
+    args.side = args.side.lower()
+    args.timeframe = args.timeframe.upper()
 
+    if args.side not in {"buy", "sell", "auto"}:
+        parser.error("--side must be buy, sell, or auto")
     if args.reopen_delay_seconds < 0:
         parser.error("--reopen-delay-seconds cannot be negative")
     if args.max_lot < args.starting_lot:
         parser.error("--max-lot must be greater than or equal to --starting-lot")
     if args.account_goal <= args.starting_profit_target:
         parser.error("--account-goal must be greater than --starting-profit-target")
+    if args.fast_sma >= args.slow_sma:
+        parser.error("--fast-sma must be smaller than --slow-sma")
+    if args.history_bars < args.slow_sma:
+        parser.error("--history-bars must be greater than or equal to --slow-sma")
 
     logging.basicConfig(
         level=getattr(logging, args.log_level),
@@ -455,6 +574,10 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> BotConfig:
     return BotConfig(
         symbol=args.symbol,
         side=args.side,
+        timeframe=args.timeframe,
+        history_bars=args.history_bars,
+        fast_sma=args.fast_sma,
+        slow_sma=args.slow_sma,
         order_count=args.orders,
         starting_lot=round_lot(args.starting_lot),
         lot_multiplier=args.lot_multiplier,

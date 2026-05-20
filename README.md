@@ -2,6 +2,16 @@
 
 Python MetaTrader 5 doubling-cycle bot.
 
+The script is written around the common MT5 Python stack:
+
+```python
+import MetaTrader5 as mt5
+import pandas as pd
+import numpy as np
+import os, sys
+from datetime import datetime, timedelta, timezone
+```
+
 ## What it does
 
 `mt5_doubler_bot.py` connects to MetaTrader 5 and manages positions that use the
@@ -14,7 +24,8 @@ configured magic number. It:
 5. Reopens the next cycle until account equity reaches `$100,000`.
 
 Live trading is off by default. The script logs intended actions unless you pass
-`--live`.
+`--live`. It can trade a fixed side (`buy` or `sell`) or use a pandas/numpy SMA
+trend filter with `--side auto`.
 
 ## Setup
 
@@ -44,6 +55,13 @@ Only run live mode on an account where you understand and accept the risk:
 python mt5_doubler_bot.py --live --symbol XAUUSD --orders 2
 ```
 
+Auto side mode uses recent MT5 candles, calculates fast and slow moving averages,
+and opens `buy` when the fast SMA is above the slow SMA, otherwise `sell`:
+
+```bash
+python mt5_doubler_bot.py --live --symbol XAUUSD --side auto --timeframe M5
+```
+
 Useful options:
 
 - `--starting-lot 0.01`: lot size for each order in the first cycle.
@@ -53,7 +71,13 @@ Useful options:
 - `--lot-multiplier 1`: keep lot size the same after each cycle.
 - `--lot-multiplier 2 --max-lot 1`: double lot size after each closed cycle up
   to the configured maximum.
-- `--side buy` or `--side sell`: direction for the cycle's market orders.
+- `--side buy`, `--side sell`, or `--side auto`: direction for each cycle's
+  market orders.
+- `--timeframe M5 --fast-sma 10 --slow-sma 30`: auto-side trend settings.
+
+Most options also support environment-variable defaults, such as `MT5_SYMBOL`,
+`MT5_SIDE`, `MT5_ORDERS`, `MT5_STARTING_LOT`, `MT5_ACCOUNT_GOAL`, and
+`MT5_LIVE`.
 
 ## Risk note
 
